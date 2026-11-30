@@ -12,7 +12,11 @@ import paddle
 import yaml
 
 from .api_config.dtype_utils import to_torch_dtype
-from .api_config.parameter_binding import bind_input_parameters, split_tensor_method_arguments
+from .api_config.parameter_binding import (
+    bind_input_parameters,
+    resolve_input_api,
+    split_tensor_method_arguments,
+)
 from .input_generation.generation_rules import input_rules
 from .input_generation.input_copy_policy import requires_inplace_input_copy
 from .input_generation.materialization import (
@@ -785,7 +789,7 @@ class APITestBase:
         return self.ana_paddle_api_info() and self.ana_torch_api_info()
 
     def ana_paddle_api_info(self):
-        self.paddle_api = eval(self.api_config.api_name)
+        self.paddle_api = resolve_input_api(self.api_config.api_name)
         self.paddle_args_config = self.api_config.args
         self.paddle_kwargs_config = self.api_config.kwargs
         return True

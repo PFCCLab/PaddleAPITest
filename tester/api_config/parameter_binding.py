@@ -195,14 +195,20 @@ class InputParameterBindingResult:
 
 
 def resolve_input_api(api_name):
-    # 只允许 Paddle 根路径，防止绑定层意外解析任意模块对象。
-    import paddle
+    # 只允许 Paddle / PaddleFleet 根路径，防止绑定层意外解析任意模块对象。
+    import importlib
 
-    resolved_api = paddle
     api_path_parts = api_name.split(".")
-    if not api_path_parts or api_path_parts[0] != "paddle":
+    if not api_path_parts or api_path_parts[0] not in ("paddle", "paddlefleet"):
         raise ValueError(f"unsupported API root: {api_name}")
-    for part in api_path_parts[1:]:
+    # PaddleFleet 的 Triton 入口在子模块里，取最长可导入的模块前缀再逐级 getattr。
+    for split in range(len(api_path_parts), 0, -1):
+        try:
+            resolved_api = importlib.import_module(".".join(api_path_parts[:split]))
+            break
+        except ImportError:
+            continue
+    for part in api_path_parts[split:]:
         resolved_api = getattr(resolved_api, part)
     return resolved_api
 

@@ -4269,3 +4269,206 @@ def _apply_input_value(api_config, input_value: InputValue, update_config):
         if tensor_config.dtype not in CAST_THROUGH_INTERMEDIATE_DTYPES:
             tensor_config.dtype = dtype_name
         tensor_config.shape = list(input_value.generated_value.shape)
+
+
+# paddlefleet_ops 路由/索引类自定义算子：索引输入只限定取值范围（不越界），
+# 不保证不重复、不保证彼此一致，重复或冲突的下标也是确定性检查要覆盖的输入。
+# 种子取自框架 RNG，--random_seed 固定后每轮生成的索引相同。
+def _custom_op_rng(rule):
+    seed = int(rule.ops.randint(0, 2**31 - 1, shape=(1,), dtype="int64")[0])
+    return numpy.random.default_rng(seed)
+
+
+# 把 numpy 整数数组按绑定的 dtype 写回输入。
+def _set_int(rule, binding, value):
+    rule.set(binding, rule.ops.asarray(numpy.asarray(value), dtype=binding.dtype))
+
+
+# arg1 是专家号，arg2 是专家数。
+def _custom_count_cumsum(rule, rng):
+    x = rule.tensor("arg1")
+    _set_int(rule, x, rng.integers(0, rule.arg("arg2"), size=x.shape))
+
+
+def _custom_filter_scores(rule, rng):
+    # Indices 与 Probs 同形，-1 表示无效位置。
+    indices = rule.tensor("arg2")
+    _set_int(rule, indices, rng.integers(-1, 16, size=indices.shape))
+
+
+# indices 可含 -1 和重复专家，offsets 不保证单调。
+def _custom_router_metadata(rule, rng):
+    indices, offsets = rule.tensor("arg1"), rule.tensor("arg2")
+    rows, topk = indices.shape
+    _set_int(rule, indices, rng.integers(-1, offsets.shape[0], size=indices.shape))
+    _set_int(rule, offsets, rng.integers(0, rows * topk + 1, size=offsets.shape))
+
+
+# arg3 是 routemap，arg6 是专家数。
+def _custom_tokens_unzip_stable(rule, rng):
+    t = rule.tensor("arg3")
+    _set_int(rule, t, rng.integers(-1, rule.arg("arg6"), size=t.shape))
+
+
+# arg3 是 rowmap，上界为各专家按 arg6 对齐后的总行数。
+def _custom_tokens_unzip_gather(rule, rng):
+    t = rule.tensor("arg3")
+    pad = rule.arg("arg6")
+    total = sum(-(-c // pad) * pad for c in rule.arg("arg5"))
+    _set_int(rule, t, rng.integers(-1, max(total, 1), size=t.shape))
+
+
+# arg2 是 rowmap，arg4 是 unzip 后的总行数。
+def _custom_tokens_unzip_slice(rule, rng):
+    t = rule.tensor("arg2")
+    _set_int(rule, t, rng.integers(-1, max(rule.arg("arg4"), 1), size=t.shape))
+
+
+def _custom_tokens_zip_prob(rule, rng):
+    rowmap, dispatched = rule.tensor("arg2"), rule.tensor("arg3")
+    # 第 e 列是全局行号，kernel 减去前面专家的总行数再读第 e 段：合法取值 -1 或 [off_e, off_e + len_e)
+    lens = [b.shape[0] for b in rule.tensors("arg1")]
+    offs = numpy.cumsum([0] + lens[:-1])
+    cols = []
+    for o, n in zip(offs, lens):
+        c = rng.integers(o - 1, o + n, size=rowmap.shape[0])
+        c[c < o] = -1
+        cols.append(c)
+    _set_int(rule, rowmap, numpy.stack(cols, axis=1))
+    _set_int(rule, dispatched, rng.integers(-1, rowmap.shape[1], size=dispatched.shape))
+
+
+# rowmap 取全局行号，不按专家分段。
+def _custom_tokens_zip_prob_seq_subbatch(rule, rng):
+    rowmap, dispatched = rule.tensor("arg2"), rule.tensor("arg3")
+    total = sum(b.shape[0] for b in rule.tensors("arg1"))
+    _set_int(rule, rowmap, rng.integers(-1, max(total, 1), size=rowmap.shape))
+    _set_int(rule, dispatched, rng.integers(-1, rowmap.shape[1], size=dispatched.shape))
+
+
+# arg3 是 scatter 下标，允许重复，arg4 是 zip 后行数。
+def _custom_tokens_zip_unique_add(rule, rng):
+    t = rule.tensor("arg3")
+    _set_int(rule, t, rng.integers(-1, max(rule.arg("arg4"), 1), size=t.shape))
+
+
+_CUSTOM_OP_INPUT_RULES = {
+    "count_cumsum": _custom_count_cumsum,
+    "filter_scores": _custom_filter_scores,
+    "router_metadata": _custom_router_metadata,
+    "tokens_unzip_stable": _custom_tokens_unzip_stable,
+    "tokens_unzip_gather": _custom_tokens_unzip_gather,
+    "tokens_unzip_slice": _custom_tokens_unzip_slice,
+    "tokens_zip_prob": _custom_tokens_zip_prob,
+    "tokens_zip_prob_seq_subbatch": _custom_tokens_zip_prob_seq_subbatch,
+    "tokens_zip_unique_add": _custom_tokens_zip_unique_add,
+    "tokens_zip_unique_add_subbatch": _custom_tokens_zip_unique_add,
+}
+
+
+@input_rules.register("paddle._C_ops._run_custom_op")
+def generate_custom_op_inputs(rule: InputRuleContext):
+    """输入规则：为路由/索引类 paddlefleet_ops 算子生成取值不越界的索引。"""
+    handler = _CUSTOM_OP_INPUT_RULES.get(rule.arg("op_name"))
+    if handler is None:
+        rule.generate()
+        return
+    handler(rule, _custom_op_rng(rule))
+    rule.generate_remaining()
+
+
+# PaddleFleet Triton 入口的索引输入同样只限取值范围（不越界），不保证单调或彼此一致。
+_PF_TRITON = "paddlefleet.triton_ops."
+
+
+# indices 可含 -1 和同行重复专家。
+def _triton_tokens_per_expert_hist(rule, rng):
+    t = rule.tensor("indices")
+    _set_int(rule, t, rng.integers(-1, rule.arg("num_experts"), size=t.shape))
+
+
+def _triton_gather(rule, rng):
+    x, index = rule.tensor("x"), rule.tensor("index")
+    axis = rule.arg("axis", 0)
+    rows = x.shape[axis]
+    # 有放回抽样制造重复下标，反向要把多个 dy 行累加到同一 dx 行。
+    _set_int(rule, index, rng.integers(0, rows, size=index.shape))
+
+
+# rows 是 dx 的行数，下标同样允许重复。
+def _triton_gather_grad(rule, rng):
+    index = rule.tensor("index")
+    _set_int(rule, index, rng.integers(0, rule.arg("rows"), size=index.shape))
+
+
+# topk_indices 允许同行重复，input_ids/is_pure_text_line 为可选输入。
+def _triton_routing_map(rule, rng):
+    g, t = rule.tensor("gate_probs"), rule.tensor("topk_indices")
+    _set_int(rule, t, rng.integers(0, g.shape[1], size=t.shape))
+    ids = rule.tensor("input_ids")
+    if ids is not None:
+        _set_int(rule, ids, rng.integers(0, 1000, size=ids.shape))
+    pt = rule.tensor("is_pure_text_line")
+    if pt is not None:
+        _set_int(rule, pt, rng.integers(0, 2, size=pt.shape))
+
+
+def _triton_doc_any(rule, rng):
+    # 每个整数输入独立取 [0, seq_len]
+    for b in rule.all_tensors:
+        if "int" in str(b.dtype):
+            seq = rule.arg("seq_len", b.shape[0])
+            _set_int(rule, b, rng.integers(0, seq + 1, size=b.shape))
+
+
+# union_ids、member_bits、union_length 各自独立取值，不由 indices 推导。
+def _triton_union_prefix_bits(rule, rng):
+    idx, ids = rule.tensor("indices"), rule.tensor("union_ids")
+    bits, ln = rule.tensor("member_bits"), rule.tensor("union_length")
+    topk, width = idx.shape[1], ids.shape[1]
+    _set_int(rule, idx, rng.integers(-1, 4 * topk, size=idx.shape))
+    _set_int(rule, ids, rng.integers(0, 4 * topk, size=ids.shape))
+    _set_int(rule, bits, rng.integers(0, 1 << rule.arg("group_size"), size=bits.shape))
+    _set_int(rule, ln, rng.integers(0, width + 1, size=ln.shape))
+
+
+def _triton_linear_cross_entropy(rule, rng):
+    # PyLayer.apply 只有 *args，参数名不可用：按位置取 weight 定 V，整数 Tensor 即 target。
+    tensors = rule.all_tensors
+    vocab = tensors[1].shape[0]
+    ignore_index = rule.argument_values()[4]
+    for binding in tensors:
+        if "int" in str(binding.dtype):
+            target = rng.integers(0, vocab, size=binding.shape)
+            target[rng.random(binding.shape) < 0.05] = ignore_index
+            _set_int(rule, binding, target)
+
+
+_TRITON_INPUT_RULES = {
+    "tokens_per_expert_hist.tokens_per_expert_histogram_triton": _triton_tokens_per_expert_hist,
+    "deterministic_gather.gather": _triton_gather,
+    "deterministic_gather.gather_grad_deterministic": _triton_gather_grad,
+    "moe_topk_fusion.routing_map_fusion_forward": _triton_routing_map,
+    "document_mask_fusion.document_mask_triton": _triton_doc_any,
+    "document_mask_fusion.cu_seqlens_triton": _triton_doc_any,
+    "document_mask_fusion.cutoff_compact_triton": _triton_doc_any,
+    "document_mask_fusion.window_topk_idxs_triton": _triton_doc_any,
+    "document_mask_fusion.compressed_doc_start_triton": _triton_doc_any,
+    "document_mask_fusion.compressed_topk_idxs_triton": _triton_doc_any,
+    "document_mask_fusion.indexer_valid_range_triton": _triton_doc_any,
+    "suppermma_union_prefix_bits.union_member_bits_with_prefix": _triton_union_prefix_bits,
+    "fused_linear_cross_entropy.fused_linear_cross_entropy."
+    "LigerFusedLinearCrossEntropyFunction.apply": _triton_linear_cross_entropy,
+}
+
+
+# 每个入口单独注册，闭包绑定各自的 handler。
+def _register_triton_rule(suffix, handler):
+    @input_rules.register(_PF_TRITON + suffix)
+    def generate_triton_inputs(rule: InputRuleContext):
+        handler(rule, _custom_op_rng(rule))
+        rule.generate_remaining()
+
+
+for _suffix, _handler in _TRITON_INPUT_RULES.items():
+    _register_triton_rule(_suffix, _handler)

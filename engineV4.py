@@ -457,6 +457,7 @@ class GpuReservationLedger:
 VALID_TEST_ARGS = {
     "test_amp",
     "test_backward",
+    "repeat_check",
     "atol",
     "rtol",
     "accuracy_manual_threshold_config",
@@ -492,6 +493,7 @@ SANITIZER_FORWARD_ARGS = {
     "accuracy_manual_threshold_config",
     "record_accuracy_tolerance",
     "test_backward",
+    "repeat_check",
     "show_runtime_status",
     "random_seed",
     "bitwise_alignment",
@@ -4785,7 +4787,7 @@ def _load_file_configs(options, finish_configs, removed_stale_logs):
                     line = line.strip()
                     if not line:
                         continue
-                    if not line.startswith("paddle."):
+                    if not line.startswith(("paddle.", "paddlefleet.")):
                         skipped_non_config += 1
                         continue
                     api_config_count += 1
@@ -5088,6 +5090,15 @@ def _build_argument_parser():
         type=parse_bool,
         default=False,
         help="Enable auto mixed precision (AMP) checks.",
+    )
+    parser.add_argument(
+        "--repeat_check",
+        type=int,
+        default=0,
+        help=(
+            "With --paddle_only, rerun forward/backward N times on the same inputs "
+            "and require bitwise-identical outputs, input grads and mutated inputs."
+        ),
     )
     parser.add_argument(
         "--num_gpus",

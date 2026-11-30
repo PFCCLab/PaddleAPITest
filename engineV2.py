@@ -78,6 +78,7 @@ VALID_TEST_ARGS = {
     "use_gpu_mode",
     "accuracy_dual_gpu",
     "runtime_config",
+    "repeat_check",
 }
 
 DEVICE_TYPE = None
@@ -891,6 +892,15 @@ def main():
         type=parse_bool,
         default=False,
         help="Run Paddle-only API support checks.",
+    )
+    parser.add_argument(
+        "--repeat_check",
+        type=int,
+        default=0,
+        help=(
+            "With --paddle_only, rerun forward/backward N times on the same inputs "
+            "and require bitwise-identical outputs, input grads and mutated inputs."
+        ),
     )
     parser.add_argument(
         "--paddle_cinn",

@@ -543,7 +543,7 @@ def analyse_configs(config_path):
     for config in configs:
         config = config.strip()
         # 直接消费配置文件的工具也遵循引擎的输入过滤协议。
-        if not config or not config.startswith("paddle."):
+        if not config or not config.startswith(("paddle.", "paddlefleet.")):
             continue
         api_config = APIConfig(config)
         api_configs.append(api_config)
