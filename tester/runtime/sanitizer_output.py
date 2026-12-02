@@ -37,6 +37,10 @@ def _is_ignored_diagnostic(block):
     first_line = block[0]
     if SANITIZER_CUDA_API_ERROR in first_line and CUDA_VERSION_ERROR_RE.search(text):
         return True
+    # cuDNN 9.20 graph 在 sanitizer 下会重复注册同名 kernel；case 本身可正常通过，
+    # 归为已知噪声，避免把 pass 的 case 同时记成 paddle_crash。
+    if SANITIZER_CUDA_API_ERROR in first_line and "Duplicate entry kernels named" in text:
+        return True
     return "CUDA_ERROR_INVALID_VALUE" in first_line and "cuGetProcAddress_v2" in text
 
 
