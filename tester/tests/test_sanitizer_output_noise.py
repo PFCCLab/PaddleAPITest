@@ -1,4 +1,7 @@
 """sanitizer 已知噪声的回归测试。"""
+
+from __future__ import annotations
+
 from tester.runtime.sanitizer_output import analyze_sanitizer_output
 
 
@@ -15,7 +18,7 @@ def test_cudnn_duplicate_kernel_is_ignored():
 
 def test_real_program_hit_is_not_ignored():
     output = (
-        "========= Program hit CUDA_ERROR_ILLEGAL_ADDRESS (error 700) due to \"an illegal memory access\"\n"
+        '========= Program hit CUDA_ERROR_ILLEGAL_ADDRESS (error 700) due to "an illegal memory access"\n'
         "=========     Saved host backtrace up to driver entry point at error\n"
         "========= \n"
     )
