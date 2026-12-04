@@ -83,6 +83,11 @@ from tester.reporting import (
     log_worker,
 )
 from tester.runtime.config_file_loader import resolve_config_files
+from tester.runtime.gpu_visibility import (
+    logical_to_physical,
+    visible_gpu_count,
+    visible_physical_gpu_ids,
+)
 from tester.runtime.runtime_config import (
     TestRuntimeConfig,
     limit_worker_layout,
@@ -2640,6 +2645,13 @@ def detect_device_type() -> str:
     if DEVICE_TYPE_DETECTED:
         return DEVICE_TYPE
 
+    # aq/调度器通过 CUDA_VISIBLE_DEVICES 分配 GPU；以它为准，不能回退到全机 NVML。
+    visible = visible_physical_gpu_ids()
+    if visible is not None:
+        DEVICE_TYPE = "gpu" if visible else "cpu"
+        DEVICE_TYPE_DETECTED = True
+        return DEVICE_TYPE
+
     # 探测顺序决定运行后端优先级：NVIDIA GPU > XPU > Iluvatar > CPU。
     try:
         _ensure_nvml()
@@ -2681,7 +2693,7 @@ def get_device_count() -> int:
     device_type = detect_device_type()
     if device_type == "gpu":
         _ensure_nvml()
-        DEVICE_COUNT = pynvml.nvmlDeviceGetCount()
+        DEVICE_COUNT = visible_gpu_count(pynvml.nvmlDeviceGetCount())
     elif device_type == "xpu":
         DEVICE_COUNT = _count_smi_devices(
             XPU_SMI_COMMAND,
@@ -2973,7 +2985,8 @@ def validate_gpu_options(options) -> tuple:
             raise ValueError("dual-GPU accuracy modes require an even --num_gpus")
         if options.num_workers_per_gpu != 1:
             raise ValueError("dual-GPU accuracy modes require --num_workers_per_gpu=1")
-    return tuple(gpu_ids)
+    # CLI 使用逻辑 id（0..visible-1）；后续内部一律使用物理 id，保证 aq 分配的卡不被绕开。
+    return logical_to_physical(gpu_ids)
 
 
 def _resolve_dump_options(parser, options):
@@ -5105,7 +5118,7 @@ def _build_argument_parser():
         "--gpu_ids",
         type=str,
         default="",
-        help="GPU IDs to use, e.g. '0', '0,2', '0-3'. Use '-1' for all GPUs.",
+        help="Logical GPU IDs, e.g. '0', '0,2', '0-3'. Use '-1' for all visible GPUs. Under aq/CUDA_VISIBLE_DEVICES, ids are 0..visible-1.",
     )
     parser.add_argument(
         "--test_cpu",

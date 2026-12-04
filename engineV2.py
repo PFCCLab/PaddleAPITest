@@ -53,6 +53,11 @@ from tester.reporting.dump_writer import (
     resolve_dump_options,
 )
 from tester.runtime.config_file_loader import resolve_config_files
+from tester.runtime.gpu_visibility import (
+    logical_to_physical,
+    visible_gpu_count,
+    visible_physical_gpu_ids,
+)
 from tester.runtime.runtime_config import (
     TestRuntimeConfig,
     limit_worker_layout,
@@ -133,6 +138,13 @@ def detect_device_type() -> str:
     if DEVICE_TYPE_DETECTED:
         return DEVICE_TYPE
 
+    # aq/调度器通过 CUDA_VISIBLE_DEVICES 分配 GPU；以它为准。
+    visible = visible_physical_gpu_ids()
+    if visible is not None:
+        DEVICE_TYPE = "gpu" if visible else "cpu"
+        DEVICE_TYPE_DETECTED = True
+        return DEVICE_TYPE
+
     # 优先尝试 NVML（NVIDIA GPU）
     try:
         pynvml.nvmlInit()
@@ -185,7 +197,7 @@ def get_device_count() -> int:
     if device_type == "gpu":
         pynvml.nvmlInit()
         try:
-            count = pynvml.nvmlDeviceGetCount()
+            count = visible_gpu_count(pynvml.nvmlDeviceGetCount())
         finally:
             pynvml.nvmlShutdown()
         DEVICE_COUNT = count
@@ -442,7 +454,8 @@ def validate_gpu_options(options) -> tuple:
             raise ValueError("dual-GPU accuracy mode requires an even --num_gpus")
         if options.num_workers_per_gpu != 1:
             raise ValueError("dual-GPU accuracy mode requires --num_workers_per_gpu=1")
-    return tuple(gpu_ids)
+    # CLI 使用逻辑 id；内部改用物理 id，避免 aq 分配之外的卡被选中。
+    return logical_to_physical(gpu_ids)
 
 
 def _dual_gpu_mode_enabled(options):
