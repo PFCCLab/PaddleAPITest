@@ -13,6 +13,8 @@ import time
 import zipfile
 from datetime import datetime
 
+from tester.runtime.gpu_visibility import logical_to_physical
+
 os.environ["FLAGS_USE_SYSTEM_ALLOCATOR"] = "1"
 os.environ["NVIDIA_TF32_OVERRIDE"] = "0"
 
@@ -205,6 +207,8 @@ def main():
         raise ValueError("必须指定 --paddle_only 或 --paddle_cinn 或 --accuracy")
 
     gpu_list = [int(g) for g in args.gpus.split(",")]
+    # CLI 使用逻辑 id；内部改用物理 id，避免在 aq 分配之外选卡。
+    gpu_list = list(logical_to_physical(gpu_list))
     concurrency = args.per_gpu_concurrency
     timeout = args.timeout
 
