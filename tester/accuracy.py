@@ -32,6 +32,39 @@ _TORCH_QUANTILE_APIS = frozenset(
 )
 _TORCH_QUANTILE_REDUCE_LIMIT = 1 << 24
 
+# paddle.split 的 int num_or_sections 语义要求轴长整除,不整除时直接 InvalidArgument;
+# 该行为从 v1.8.5 就存在,是 Paddle 的既定语义而不是缺陷。torch.split 允许最后一段更小,
+# 两者没有可比性,这类 case 直接跳过精度比较(见 references/09-paddle-whl-bisect.md)。
+_PADDLE_SPLIT_APIS = frozenset({"paddle.split", "paddle.Tensor.split"})
+
+
+def split_num_not_divisible(api_name, args, kwargs):
+    """split(int num) 时轴长不整除返回 (True, 跳过原因)。"""
+    if api_name not in _PADDLE_SPLIT_APIS:
+        return False, ""
+    try:
+        arguments = bind_input_parameters(
+            api_name, args, kwargs, apply_defaults=True
+        ).arguments
+        num = arguments.get("num_or_sections")
+        axis = arguments.get("axis", 0)
+        if isinstance(num, bool) or not isinstance(num, int) or num <= 0:
+            return False, ""
+        if isinstance(axis, bool) or not isinstance(axis, int):
+            return False, ""
+        shape = arguments["x"].shape
+        axis_dim = shape[axis]
+        if not isinstance(axis_dim, int) or axis_dim % num == 0:
+            return False, ""
+    except Exception:
+        # 绑定失败时保持原有流程,skip 判定不能引入新的失败点。
+        return False, ""
+    return True, (
+        f"paddle.split(num_or_sections={num}, axis={axis}) on shape {list(shape)}: "
+        f"axis size {axis_dim} is not divisible by {num}; long-standing Paddle "
+        "semantic, torch comparison skipped"
+    )
+
 
 class APITestAccuracy(APITestBase):
     input_operation_mode = "accuracy"
@@ -209,6 +242,12 @@ class APITestAccuracy(APITestBase):
         elif isinstance(axis, int):
             axis = [axis]
         return math.prod(shape[a] for a in axis) > _TORCH_QUANTILE_REDUCE_LIMIT
+
+    def _skip_due_to_split_semantics(self):
+        """split(int num) 轴长不整除:Paddle 长期语义,跳过与 torch 的精度对比。"""
+        return split_num_not_divisible(
+            self.api_config.api_name, self.api_config.args, self.api_config.kwargs
+        )
 
     def _assert_with_bitwise_knows(self, assertion, *, atol, rtol):
         """严格比较失败后，仅对 YAML 命中的 API 使用已知容差复核。"""
@@ -1006,6 +1045,12 @@ class APITestAccuracy(APITestBase):
                 "quantile reduce size exceeds 2^24; torch.quantile unsupported",
                 stage=self.STAGE_INPUT,
             )
+            self.dump_finalize("skip")
+            return
+        split_skip, split_reason = self._skip_due_to_split_semantics()
+        if split_skip:
+            # split(int num) 轴长不整除是 Paddle 既定语义，不是可对比的精度问题。
+            self.report_case_result("skip", split_reason, stage=self.STAGE_INPUT)
             self.dump_finalize("skip")
             return
 
