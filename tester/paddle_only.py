@@ -7,6 +7,7 @@ import paddle
 
 from .api_config.parameter_binding import bind_input_parameters
 from .base import APITestBase, GpuMemoryGuardSkip
+from .input_generation.input_copy_policy import requires_inplace_input_copy
 from .input_generation.tensor_config import TensorConfig
 
 # from func_timeout import func_set_timeout
@@ -69,6 +70,7 @@ class APITestPaddleOnly(APITestBase):
             runtime_config=kwargs.get("runtime_config"),
         )
         self.test_amp = kwargs.get("test_amp", False)
+        self.repeat_check = int(kwargs.get("repeat_check", 0) or 0)
 
     # @func_set_timeout(600)
     def _is_mutating_paddle_api(self):
@@ -211,7 +213,93 @@ class APITestPaddleOnly(APITestBase):
                 allow_unused=True,
             )
             self.dump_save("paddle_input_grads", input_grads, framework="paddle")
+            self.dump_event("paddle_backward_done")
+            return input_grads
         self.dump_event("paddle_backward_done")
+
+    @staticmethod
+    def _bitwise_fingerprint(values):
+        """把张量树展平成 (shape, dtype, bytes)；位宽 1/2 字节的浮点先按整数视图读出，NaN 也按位比较。"""
+        result = []
+
+        def visit(item):
+            if isinstance(item, paddle.Tensor):
+                t = item.detach().contiguous()
+                if t.dtype in (paddle.bfloat16, paddle.float8_e4m3fn, paddle.float8_e5m2):
+                    t = t.view(paddle.uint8 if t.element_size() == 1 else paddle.int16)
+                result.append((tuple(t.shape), str(item.dtype), t.numpy().tobytes()))
+            elif isinstance(item, (list, tuple)):
+                for child in item:
+                    visit(child)
+            elif isinstance(item, dict):
+                for child in item.values():
+                    visit(child)
+            else:
+                result.append(item)
+
+        visit(values)
+        return result
+
+    def _first_mismatch(self, ref, cur):
+        if len(ref) != len(cur):
+            return f"tensor count {len(ref)} vs {len(cur)}"
+        for i, (a, b) in enumerate(zip(ref, cur)):
+            if a != b:
+                return f"index {i}"
+        return None
+
+    def _copy_paddle_input_as_leaves(self):
+        # 首轮输入是叶子（原地算子再经 assign 成非叶子）；assign 副本是非叶子，
+        # Paddle 会把 PyLayer 返回的 fp32 梯度转成参数 dtype，重跑须同样从叶子出发。
+        def copy(data):
+            if isinstance(data, paddle.Tensor):
+                leaf = data.detach().clone()
+                leaf.stop_gradient = data.stop_gradient
+                return leaf
+            if isinstance(data, (list, tuple)):
+                return type(data)(copy(item) for item in data)
+            return data
+
+        args = [copy(arg) for arg in self.paddle_args]
+        kwargs = type(self.paddle_kwargs)((k, copy(v)) for k, v in self.paddle_kwargs.items())
+        return args, kwargs
+
+    def _run_repeat_check(self, snapshot, ref, exemption_scope):
+        """用首轮前保存的输入副本重跑，前向输出、输入梯度和输入终值必须逐位一致。"""
+        for run in range(1, self.repeat_check + 1):
+            self.paddle_args, self.paddle_kwargs = snapshot
+            self.paddle_args, self.paddle_kwargs = self._copy_paddle_input_as_leaves()
+            if requires_inplace_input_copy(self.api_config):
+                self.paddle_args, self.paddle_kwargs = self.copy_paddle_input()
+            # 每轮先用不同值占用再释放显存，未写满的输出会读到不同的旧值
+            for n in (256, 4096, 65536, 1 << 20, 1 << 22, 1 << 24):
+                paddle.full([n], run * 3.7, "float32")
+            with self._nan_inf_check_disabled(exemption_scope in {"all", "forward"}):
+                output = self._run_paddle_forward()
+            with self._nan_inf_check_disabled(exemption_scope == "all"):
+                grads = self._run_paddle_backward(output)
+            self.check_operator_cuda_error()
+            cur = self._repeat_fingerprints(output, grads)
+            # comp 标记沿用 accuracy_stable 的 P1P2/P1P2B，便于按同一维度统计。
+            for part, stage, comp in (
+                ("forward", self.STAGE_COMPARE_FORWARD, "P1P2"),
+                ("inputs", self.STAGE_COMPARE_FORWARD, "P1P2"),
+                ("grads", self.STAGE_COMPARE_BACKWARD, "P1P2B"),
+            ):
+                where = self._first_mismatch(ref[part], cur[part])
+                if where is not None:
+                    return (
+                        stage,
+                        f"repeat_check {comp}: run {run} {part} differs from run 0 at {where}",
+                    )
+        return None
+
+    def _repeat_fingerprints(self, output, grads):
+        return {
+            "forward": self._bitwise_fingerprint(output),
+            "inputs": self._bitwise_fingerprint(self.get_paddle_input_list()),
+            "grads": self._bitwise_fingerprint(grads),
+        }
 
     def _finalize_paddle_only(self, status):
         self.clear_runtime_inputs("paddle")
@@ -278,6 +366,10 @@ class APITestPaddleOnly(APITestBase):
                     self._finalize_paddle_only("paddle_error")
                     return
                 self.clear_generated_input_values()
+                # 原地修改型算子会改写输入，重跑必须从首轮前的副本出发。
+                repeat_snapshot = (
+                    self._copy_paddle_input_as_leaves() if self.repeat_check > 0 else None
+                )
                 self.dump_save(
                     "paddle_inputs",
                     {"args": self.paddle_args, "kwargs": self.paddle_kwargs},
@@ -311,7 +403,7 @@ class APITestPaddleOnly(APITestBase):
         # 反向阶段单独处理显存保护异常和框架异常。
         try:
             with self._nan_inf_check_disabled(exemption_scope == "all"):
-                self._run_paddle_backward(paddle_output)
+                input_grads = self._run_paddle_backward(paddle_output)
         except GpuMemoryGuardSkip as err:
             self.report_case_result(
                 "oom",
@@ -344,6 +436,26 @@ class APITestPaddleOnly(APITestBase):
             if fatal:
                 raise
             return
+
+        if self.repeat_check > 0:
+            try:
+                ref = self._repeat_fingerprints(paddle_output, input_grads)
+                del paddle_output, input_grads
+                mismatch = self._run_repeat_check(repeat_snapshot, ref, exemption_scope)
+            except Exception as err:
+                _, fatal = self._report_paddle_only_error(
+                    err,
+                    "paddle_error",
+                    self.STAGE_PADDLE_FORWARD,
+                )
+                if fatal:
+                    raise
+                return
+            if mismatch is not None:
+                stage, message = mismatch
+                self.report_case_result("paddle_accuracy", message, stage=stage)
+                self._finalize_paddle_only("paddle_accuracy")
+                return
 
         self.report_case_result("pass")
         self._finalize_paddle_only("pass")
